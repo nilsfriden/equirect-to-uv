@@ -1,0 +1,115 @@
+name: Build
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Install ffmpeg
+        run: choco install ffmpeg -y
+
+      - name: Find ffmpeg
+        id: ffmpeg
+        shell: bash
+        run: |
+          FFMPEG_PATH=$(which ffmpeg)
+          FFMPEG_DIR=$(dirname "$FFMPEG_PATH")
+          echo "dir=$FFMPEG_DIR" >> "$GITHUB_OUTPUT"
+          echo "Found ffmpeg at: $FFMPEG_DIR"
+
+      - name: Build exe
+        shell: bash
+        run: |
+          python -m PyInstaller --onefile --windowed --name "EquirectToUV" \
+            --add-binary "${{ steps.ffmpeg.outputs.dir }}/ffmpeg.exe;." \
+            --add-binary "${{ steps.ffmpeg.outputs.dir }}/ffprobe.exe;." \
+            equirect_to_uv_gui_v2.py
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EquirectToUV-Windows
+          path: dist/EquirectToUV.exe
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Install ffmpeg
+        run: brew install ffmpeg
+
+      - name: Find ffmpeg
+        id: ffmpeg
+        run: |
+          FFMPEG_DIR=$(dirname $(which ffmpeg))
+          echo "dir=$FFMPEG_DIR" >> "$GITHUB_OUTPUT"
+          echo "Found ffmpeg at: $FFMPEG_DIR"
+
+      - name: Build app
+        run: |
+          python -m PyInstaller --onefile --windowed --name "EquirectToUV" \
+            --add-binary "${{ steps.ffmpeg.outputs.dir }}/ffmpeg:." \
+            --add-binary "${{ steps.ffmpeg.outputs.dir }}/ffprobe:." \
+            equirect_to_uv_gui_v2.py
+
+      - name: Zip app
+        run: cd dist && zip -r EquirectToUV-macOS.zip EquirectToUV.app || zip EquirectToUV-macOS.zip EquirectToUV
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EquirectToUV-macOS
+          path: dist/EquirectToUV-macOS.zip
+
+  release:
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: EquirectToUV-Windows
+          path: ./artifacts
+
+      - name: Download macOS build
+        uses: actions/download-artifact@v4
+        with:
+          name: EquirectToUV-macOS
+          path: ./artifacts
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/EquirectToUV.exe
+            artifacts/EquirectToUV-macOS.zip
+          generate_release_notes: true

@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+build/
+dist/
+*.spec
+*.egg-info/
+.equirect_uv_config.json
+*.npz
+*.mov
+*.mp4
+*.mkv
+*.avi
+*.mxf
+.DS_Store
+Thumbs.db
