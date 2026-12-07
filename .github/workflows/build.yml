@@ -21,12 +21,22 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
+      # chocolatey\bin only holds small launchers that do not work on other
+      # computers. The real programs are under chocolatey\lib.
       - name: Install ffmpeg
-        run: choco install ffmpeg -y
+        run: |
+          choco install ffmpeg -y
+          mkdir ffmpeg
+          foreach ($name in "ffmpeg.exe", "ffprobe.exe") {
+            $real = Get-ChildItem C:\ProgramData\chocolatey\lib -Recurse -Filter $name | Sort-Object Length | Select-Object -Last 1
+            Copy-Item $real.FullName ffmpeg
+            & ".\ffmpeg\$name" -version
+            if ($LASTEXITCODE) { exit 1 }
+          }
 
       - name: Build exe
         run: |
-          python -m PyInstaller --onefile --windowed --name "EquirectToUV" --add-binary "C:\ProgramData\chocolatey\bin\ffmpeg.exe;." --add-binary "C:\ProgramData\chocolatey\bin\ffprobe.exe;." equirect_to_uv_gui_v2.py
+          python -m PyInstaller --onefile --windowed --name "EquirectToUV" --icon icon.ico --add-data "icon.ico;." --add-data "fonts;fonts" --add-binary "ffmpeg\ffmpeg.exe;." --add-binary "ffmpeg\ffprobe.exe;." equirect_to_uv_gui_v2.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -35,7 +45,9 @@ jobs:
           path: dist/EquirectToUV.exe
 
   build-macos:
-    runs-on: macos-latest
+    # Homebrew's ffmpeg only runs on the macOS it was made for or later, so
+    # build on the oldest one that GitHub offers.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -52,15 +64,7 @@ jobs:
         run: brew install ffmpeg
 
       - name: Build app
-        run: |
-          FFMPEG_DIR=$(dirname $(which ffmpeg))
-          python -m PyInstaller --onefile --windowed --name "EquirectToUV" \
-            --add-binary "$FFMPEG_DIR/ffmpeg:." \
-            --add-binary "$FFMPEG_DIR/ffprobe:." \
-            equirect_to_uv_gui_v2.py
-
-      - name: Zip app
-        run: cd dist && zip -r EquirectToUV-macOS.zip EquirectToUV.app || zip EquirectToUV-macOS.zip EquirectToUV
+        run: bash build_mac.sh
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
