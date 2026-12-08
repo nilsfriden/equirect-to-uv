@@ -21,11 +21,14 @@ import threading
 import os
 import sys
 import time
+import math
+import re
+from concurrent.futures import ThreadPoolExecutor
 
 import theme
 
 NAME = "Equirect to UV"
-VERSION = "5.5"
+VERSION = "5.6"
 
 # ─── FFmpeg path resolution (supports PyInstaller bundle) ─────
 
@@ -171,157 +174,158 @@ def rotation_matrix(pan_deg, tilt_deg, roll_deg):
     Ry = np.array([[cy,0,sy],[0,1,0],[-sy,0,cy]])
     return Ry @ Rx @ Rz
 
-def dirs_to_uv(dirs, eq_w, eq_h, mirror=False):
-    """Convert normalized direction vectors to equirect UV coordinates.
-    Cylindrical mode needs wall positions, not directions: see build_remap,
-    apply_orientation and render_room_view."""
-    dx = -dirs[:,0] if mirror else dirs[:,0]
-    dz = dirs[:,2]
-    dy = dirs[:,1]
-
-    u = np.arctan2(dx, -dz) / (2*np.pi) + 0.5
-    v = np.arcsin(np.clip(dy, -1, 1)) / np.pi + 0.5
-    valid = np.ones(len(u), dtype=bool)
-
-    px = (u * (eq_w-1)).astype(np.float32)
-    py = ((1.0-v) * (eq_h-1)).astype(np.float32)
-    return px, py, valid
-
 def cylinder_scale(verts, faces, center, eq_w, eq_h, hfov):
     """Height in the room that a panorama covers, from the median distance to the walls."""
     offsets = verts[[fv[0] for fv, ft in faces]] - center
     avg_dist = max(np.median(np.hypot(offsets[:,0], offsets[:,2])), 0.5)
-    return avg_dist * (eq_h / eq_w) * np.radians(hfov)
+    return float(avg_dist * (eq_h / eq_w) * np.radians(hfov))
 
-def build_remap(verts, uvs, faces, out_w, out_h, eq_w, eq_h, center, rot_mat,
-                mirror=False, mode='equirect', hfov=360.0):
-    map_x = np.full((out_h, out_w), np.nan, dtype=np.float32)
-    map_y = np.full((out_h, out_w), np.nan, dtype=np.float32)
-    hfov_rad = np.radians(hfov)
+# ─── Remapping ─────────────────────────────────────────────────
 
+POOL = ThreadPoolExecutor(min(os.cpu_count() or 4, 16))   # numpy and OpenCV let other threads run while they work
+EDGE = 2            # pixels the picture goes on past the edge of a UV island, so nothing dark is blended in there
+OUTSIDE = -16.0     # source x of a pixel the panorama does not reach: far enough out to come back black
+QUALITY = {         # name: (bicubic and not bilinear, samples along each side of a pixel)
+    "Fast": (False, 1),
+    "Sharp": (True, 1),
+    "Best": (True, 2),
+}
+
+def in_strips(rows, width, work):
+    """Call work(first row, end row) for all the rows, on every core.
+    A strip is small enough to stay in the processor's cache."""
+    step = max(1, 65536 // max(width, 1))
+    list(POOL.map(lambda row: work(row, min(row + step, rows)), range(0, rows, step)))
+
+def source_xy(dx, dy, dz, src_w, src_h, mode='equirect', hfov=360.0, vscale=1.0):
+    """The place in the source, in pixels, that is seen in the direction (dx, dy, dz) from the
+    projection center. For a panorama the three are positions on the walls instead, and vscale
+    is the height it covers. Pixel centres are at whole numbers, as cv2.remap counts them.
+    The arrays are float32 and are used up."""
     if mode == 'cylindrical':
-        cyl_vscale = cylinder_scale(verts, faces, center, eq_w, eq_h, hfov)
+        y = dy * (-src_h / vscale) + (src_h / 2 - 0.5)
+        x = np.arctan2(dx, np.negative(dz, out=dz), out=dx)
+        x *= src_w / math.radians(hfov)
+        x += src_w / 2 - 0.5
+        off = (x < -0.5) | (x > src_w - 0.5) | (y < -0.5) | (y > src_h - 0.5)
+        np.clip(x, 0, src_w - 1, out=x)
+        np.clip(y, 0, src_h - 1, out=y)
+        x[off] = OUTSIDE
+        return x, y
+    level = np.hypot(dx, dz)
+    x = np.arctan2(dx, np.negative(dz, out=dz), out=dx)
+    x *= src_w / (2 * math.pi)      # from -0.5 to width - 0.5: the remap wraps around
+    x += src_w / 2 - 0.5
+    y = np.arctan2(dy, level, out=dy)
+    y *= -src_h / math.pi
+    y += src_h / 2 - 0.5
+    return x, np.clip(y, 0, src_h - 1, out=y)
 
-    for fv, ft in faces:
-        uv0 = uvs[ft[0]] * [out_w, out_h]
-        uv1 = uvs[ft[1]] * [out_w, out_h]
-        uv2 = uvs[ft[2]] * [out_w, out_h]
-        p0, p1, p2 = verts[fv[0]], verts[fv[1]], verts[fv[2]]
-        bmin_x = max(0, int(np.floor(min(uv0[0], uv1[0], uv2[0]))))
-        bmax_x = min(out_w-1, int(np.ceil(max(uv0[0], uv1[0], uv2[0]))))
-        bmin_y = max(0, int(np.floor(min(uv0[1], uv1[1], uv2[1]))))
-        bmax_y = min(out_h-1, int(np.ceil(max(uv0[1], uv1[1], uv2[1]))))
-        if bmax_x < bmin_x or bmax_y < bmin_y: continue
-        px_r = np.arange(bmin_x, bmax_x+1) + 0.5
-        py_r = np.arange(bmin_y, bmax_y+1) + 0.5
-        gx, gy = np.meshgrid(px_r, py_r)
-        pts = np.stack([gx.ravel(), gy.ravel()], axis=-1)
-        v0, v1 = uv1-uv0, uv2-uv0
-        d00, d01, d11 = np.dot(v0,v0), np.dot(v0,v1), np.dot(v1,v1)
-        denom = d00*d11 - d01*d01
-        if abs(denom) < 1e-10: continue
-        v2 = pts - uv0
-        b1 = (d11*(v2@v0) - d01*(v2@v1)) / denom
-        b2 = (d00*(v2@v1) - d01*(v2@v0)) / denom
-        b0 = 1.0 - b1 - b2
-        mask = (b0 >= -0.001) & (b1 >= -0.001) & (b2 >= -0.001)
-        if not mask.any(): continue
-        pos3d = b0[mask,None]*p0 + b1[mask,None]*p1 + b2[mask,None]*p2
+class Layout:
+    """A room drawn in its UV layout at one output size: the 3D position of every pixel.
+    It depends only on the room and the size, so it is made once and serves every orientation."""
 
-        if mode == 'cylindrical':
-            # Raw world offset, rotated
-            offs = (rot_mat @ (pos3d - center).T).T
-            dx = -offs[:,0] if mirror else offs[:,0]
-            dz = offs[:,2]
-            dy = offs[:,1]
-            u = np.arctan2(dx, -dz) / hfov_rad + 0.5
-            v = 0.5 + dy / cyl_vscale
-            valid = (u >= 0) & (u <= 1) & (v >= 0) & (v <= 1)
-            src_x = (u * (eq_w-1)).astype(np.float32)
-            src_y = ((1.0-v) * (eq_h-1)).astype(np.float32)
+    def __init__(self, verts, uvs, faces, w, h, rotate=False):
+        corners = np.array([fv for fv, ft in faces])
+        uv = uvs[np.array([ft for fv, ft in faces])]
+        if rotate:      # the layout turned 90° left
+            flat = np.stack([(1 - uv[:,:,1]) * w, (1 - uv[:,:,0]) * h], axis=-1)
         else:
-            dirs = pos3d - center
-            dirs /= np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-6)
-            dirs = (rot_mat @ dirs.T).T
-            src_x, src_y, valid = dirs_to_uv(dirs, eq_w, eq_h, mirror)
+            flat = np.stack([uv[:,:,0] * w, (1 - uv[:,:,1]) * h], axis=-1)
+        # A triangle as three rows of [x, y, 1]. Its inverse gives everything that is linear across it.
+        tri = np.concatenate([flat, np.ones((len(flat), 3, 1))], axis=-1)
+        real = np.abs(np.linalg.det(tri)) > 1e-6
+        tri, flat, corners = tri[real], flat[real], corners[real]
+        inv = np.linalg.inv(tri)
+        self.plane = inv @ verts[corners]       # per triangle: position per pixel right, per pixel down, at 0, 0
+        if not len(flat):
+            self.plane = np.zeros((1, 3, 3))
+        # Distance in pixels from each of the three sides, positive inside.
+        sides = (inv / np.hypot(inv[:,0:1], inv[:,1:2])).astype(np.float32)
 
-        pts_m = pts[mask]
-        ix = np.clip(pts_m[:,0].astype(int), 0, out_w-1)
-        iy = np.clip((out_h-1 - pts_m[:,1]).astype(int), 0, out_h-1)
-        map_x[iy[valid], ix[valid]] = src_x[valid]
-        map_y[iy[valid], ix[valid]] = src_y[valid]
-    map_x = np.nan_to_num(map_x, nan=-1.0)
-    map_y = np.nan_to_num(map_y, nan=-1.0)
-    return map_x, map_y
+        # Every pixel goes to the triangle its centre is deepest inside. That leaves no gaps along shared sides.
+        deep = np.full((h, w), -0.001, np.float32)
+        face = np.full((h, w), -1, np.int32)
+        low = np.clip(np.floor(flat.min(axis=1) - 1), 0, (w, h)).astype(int)
+        high = np.clip(np.ceil(flat.max(axis=1) + 1), 0, (w, h)).astype(int)
+        for i, ((x0, y0), (x1, y1), (kx, ky, k1)) in enumerate(zip(low.tolist(), high.tolist(), sides)):
+            if x1 <= x0 or y1 <= y0:
+                continue
+            x = np.arange(x0, x1, dtype=np.float32) + 0.5
+            y = np.arange(y0, y1, dtype=np.float32)[:, None] + 0.5
+            a, b, c = (x * kx[n] + (y * ky[n] + k1[n]) for n in range(3))
+            d = np.minimum(np.minimum(a, b, out=a), c, out=a)
+            part = deep[y0:y1, x0:x1]
+            nearer = d > part
+            part[nearer] = d[nearer]
+            face[y0:y1, x0:x1][nearer] = i
+        if EDGE and (face >= 0).any():
+            # A pixel just outside an island carries on the triangle of the nearest pixel inside it.
+            far, nearest = cv2.distanceTransformWithLabels((face < 0).astype(np.uint8), cv2.DIST_L2, 5,
+                                                           labelType=cv2.DIST_LABEL_PIXEL)
+            owner = np.zeros(nearest.max() + 1, np.int32)
+            owner[nearest[face >= 0]] = face[face >= 0]
+            rim = (face < 0) & (far <= EDGE)
+            face[rim] = owner[nearest[rim]]
 
-def build_uv_to_3d_map(verts, uvs, faces, out_w, out_h):
-    """Rasterize UV triangles to get 3D world position per output pixel.
-    Slow (~3s), but only depends on geometry — compute once."""
-    pos = np.full((out_h, out_w, 3), np.nan, dtype=np.float32)
-    for fv, ft in faces:
-        uv0 = uvs[ft[0]] * [out_w, out_h]
-        uv1 = uvs[ft[1]] * [out_w, out_h]
-        uv2 = uvs[ft[2]] * [out_w, out_h]
-        p0, p1, p2 = verts[fv[0]], verts[fv[1]], verts[fv[2]]
-        bmin_x = max(0, int(np.floor(min(uv0[0], uv1[0], uv2[0]))))
-        bmax_x = min(out_w-1, int(np.ceil(max(uv0[0], uv1[0], uv2[0]))))
-        bmin_y = max(0, int(np.floor(min(uv0[1], uv1[1], uv2[1]))))
-        bmax_y = min(out_h-1, int(np.ceil(max(uv0[1], uv1[1], uv2[1]))))
-        if bmax_x < bmin_x or bmax_y < bmin_y: continue
-        px_r = np.arange(bmin_x, bmax_x+1) + 0.5
-        py_r = np.arange(bmin_y, bmax_y+1) + 0.5
-        gx, gy = np.meshgrid(px_r, py_r)
-        pts = np.stack([gx.ravel(), gy.ravel()], axis=-1)
-        v0, v1 = uv1-uv0, uv2-uv0
-        d00, d01, d11 = np.dot(v0,v0), np.dot(v0,v1), np.dot(v1,v1)
-        denom = d00*d11 - d01*d01
-        if abs(denom) < 1e-10: continue
-        v2 = pts - uv0
-        b1 = (d11*(v2@v0) - d01*(v2@v1)) / denom
-        b2 = (d00*(v2@v1) - d01*(v2@v0)) / denom
-        b0 = 1.0 - b1 - b2
-        mask = (b0 >= -0.001) & (b1 >= -0.001) & (b2 >= -0.001)
-        if not mask.any(): continue
-        pos3d = (b0[mask,None]*p0 + b1[mask,None]*p1 + b2[mask,None]*p2).astype(np.float32)
-        pts_m = pts[mask]
-        ix = np.clip(pts_m[:,0].astype(int), 0, out_w-1)
-        iy = np.clip((out_h-1 - pts_m[:,1]).astype(int), 0, out_h-1)
-        pos[iy, ix] = pos3d
-    return pos
+        self.face = face                        # the triangle each pixel shows
+        self.inside = face >= 0                 # the pixels with a picture: the islands and EDGE around them
+        self.mask = np.repeat(self.inside.view(np.uint8)[:, :, None] * 255, 3, axis=2)
+        self.pos = np.empty((3, h, w), np.float32)
+        plane = self.plane
+        def place(r0, r1):
+            f = face[r0:r1]
+            x = np.arange(w) + 0.5
+            y = np.arange(r0, r1)[:, None] + 0.5
+            for n in range(3):
+                self.pos[n, r0:r1] = plane[f, 0, n] * x + plane[f, 1, n] * y + plane[f, 2, n]
+        in_strips(h, w, place)
 
-def apply_orientation(pos3d_map, eq_w, eq_h, center, rot_mat,
-                     mirror=False, mode='equirect', hfov=360.0):
-    """From precomputed 3D positions, compute remap tables. Fast per call."""
-    h, w = pos3d_map.shape[:2]
-    valid_geo = ~np.isnan(pos3d_map[:,:,0])
-    pts = pos3d_map[valid_geo]
-    hfov_rad = np.radians(hfov)
+    def maps(self, src_w, src_h, center, rot, mirror=False, mode='equirect', hfov=360.0, vscale=1.0,
+             samples=1, out=None):
+        """Where each output pixel is taken from in a source of src_w × src_h: x and y, for warp().
+        With samples 2 the maps are twice the output's size: four places per pixel, which warp() averages.
+        out: maps from an earlier call, to fill again."""
+        h, w = self.inside.shape
+        if out is None:
+            out = tuple(np.empty((h * samples, w * samples), np.float32) for _ in range(2))
+        turn = np.array(rot, dtype=np.float64) * [[-1.0 if mirror else 1.0], [1.0], [1.0]]
+        move = (-turn @ center).tolist()
+        cells = [(i, j) for j in range(samples) for i in range(samples)]
+        # How far each sample is from the middle of its pixel, in the turned room, for every triangle.
+        shifts = [np.ascontiguousarray((((i + 0.5) / samples - 0.5) * self.plane[:,0]
+                                        + ((j + 0.5) / samples - 0.5) * self.plane[:,1]) @ turn.T, np.float32).T.copy()
+                  for i, j in cells]
+        turn = turn.tolist()
 
-    if mode == 'cylindrical':
-        offs = (rot_mat @ (pts - center).T).T
-        dx = -offs[:,0] if mirror else offs[:,0]
-        dz = offs[:,2]
-        dy = offs[:,1]
-        horiz_dists = np.sqrt(dx**2 + dz**2)
-        avg_dist = max(np.median(horiz_dists), 0.5)
-        cyl_vscale = avg_dist * (eq_h / eq_w) * hfov_rad
-        u = np.arctan2(dx, -dz) / hfov_rad + 0.5
-        v = 0.5 + dy / cyl_vscale
-        valid_proj = (u >= 0) & (u <= 1) & (v >= 0) & (v <= 1)
-        src_x = (u * (eq_w-1)).astype(np.float32)
-        src_y = ((1.0-v) * (eq_h-1)).astype(np.float32)
+        def strip(r0, r1):
+            p, d = self.pos[:, r0:r1], []
+            for m, t in zip(turn, move):
+                v = p[0] * m[0]
+                v += p[1] * m[1]
+                v += p[2] * m[2]
+                v += t
+                d.append(v)
+            for (i, j), shift in zip(cells, shifts):
+                at = d if samples == 1 else [d[n] + shift[n][self.face[r0:r1]] for n in range(3)]
+                x, y = source_xy(*at, src_w, src_h, mode, hfov, vscale)
+                out[0][r0 * samples + j:r1 * samples:samples, i::samples] = x
+                out[1][r0 * samples + j:r1 * samples:samples, i::samples] = y
+        in_strips(h, w, strip)
+        return out
+
+def warp(frame, maps, mask, out, big=None, cubic=True, wrap=True):
+    """Resample a source frame into out, with maps from Layout.maps. Where the maps are finer than out
+    the frame goes to big first, and several samples are averaged into each pixel.
+    wrap: the source goes all the way round, so its left and right edges meet."""
+    how = cv2.INTER_CUBIC if cubic else cv2.INTER_LINEAR
+    border = cv2.BORDER_WRAP if wrap else cv2.BORDER_CONSTANT
+    if maps[0].shape == out.shape[:2]:
+        out = cv2.remap(frame, maps[0], maps[1], how, dst=out, borderMode=border)
     else:
-        dirs = pts - center
-        dirs /= np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-6)
-        dirs = (rot_mat @ dirs.T).T
-        src_x, src_y, valid_proj = dirs_to_uv(dirs, eq_w, eq_h, mirror)
-
-    map_x = np.full((h, w), -1.0, dtype=np.float32)
-    map_y = np.full((h, w), -1.0, dtype=np.float32)
-    geo_indices = np.where(valid_geo)
-    map_x[geo_indices[0][valid_proj], geo_indices[1][valid_proj]] = src_x[valid_proj]
-    map_y[geo_indices[0][valid_proj], geo_indices[1][valid_proj]] = src_y[valid_proj]
-    return map_x, map_y
+        big = cv2.remap(frame, maps[0], maps[1], how, dst=big, borderMode=border)
+        out = cv2.resize(big, (out.shape[1], out.shape[0]), dst=out, interpolation=cv2.INTER_AREA)
+    return cv2.bitwise_and(out, mask, dst=out)
 
 # ─── Keyframe interpolation ──────────────────────────────────
 
@@ -360,12 +364,9 @@ def interpolate_keyframes(keyframes, frame_num):
 
     return kf[-1][1:]
 
-def remap_frame(frame, map_x, map_y):
-    valid = (map_x >= 0) & (map_y >= 0)
-    result = cv2.remap(frame, map_x, map_y, cv2.INTER_LINEAR,
-                       borderMode=cv2.BORDER_CONSTANT, borderValue=(0,0,0))
-    result[~valid] = 0
-    return result
+# Pixel formats with more than 8 bits a channel, by ffmpeg's names: yuv420p10le, rgb48be, gray16le, p010le…
+DEEP = re.compile(r'p(9|10|12|14|16)(le|be)?$|^(gray|ya|xyz|x2rgb|x2bgr)\d\d|(48|64)(le|be)?$'
+                  r'|^p[0-4]1[026]|^y21[026]|^v210|f(16|32)(le|be)?$')
 
 def probe_video(path):
     cmd = [FFPROBE,'-v','quiet','-print_format','json','-show_streams','-show_format', str(path)]
@@ -379,18 +380,62 @@ def probe_video(path):
     fps = float(num)/float(den)
     nb = vs.get('nb_frames')
     fc = int(nb) if nb and nb != 'N/A' else int(float(info.get('format',{}).get('duration',0)) * fps)
+    pix = vs.get('pix_fmt') or ''
+    # HD video that does not say how its colours are stored is BT.709. ffmpeg would take it for BT.601.
+    bt709 = (vs.get('color_space') in (None, 'unknown') and int(vs['height']) > 576 and pix.startswith('yuv')
+             and not pix.startswith('yuvj') and vs.get('color_range') != 'pc')
     return {'width': int(vs['width']), 'height': int(vs['height']),
             'fps': fps, 'fps_str': vs.get('r_frame_rate','25/1'), 'frame_count': fc,
-            'codec': vs.get('codec_name','?')}
+            'codec': vs.get('codec_name','?'), 'bt709': bt709, 'deep': bool(DEEP.search(pix))}
 
-def extract_frame(path, frame_num, fps, w, h):
-    ts = frame_num / fps
-    cmd = [FFMPEG,'-hide_banner','-loglevel','error',
-           '-ss', f'{ts:.4f}', '-i', str(path), '-frames:v','1',
-           '-vf', f'scale={w}:{h}', '-f','rawvideo','-pix_fmt','bgr24','pipe:1']
-    r = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, **_SP_KWARGS)
-    if r.returncode != 0 or len(r.stdout) < w*h*3: return None
-    return np.frombuffer(r.stdout[:w*h*3], dtype=np.uint8).reshape(h, w, 3)
+def decode_filter(info, w, h):
+    """The ffmpeg filter that makes a frame w × h for the remap.
+    Without full_chroma_int the colour of 4:2:0 video comes out in blocks of 2 × 2 pixels."""
+    return (f'scale={w}:{h}:flags=bicubic+accurate_rnd+full_chroma_int'
+            + (':in_color_matrix=bt709' if info.get('bt709') else ''))
+
+def frame_pipe():
+    """(read end, write end) of a pipe for raw frames. Windows makes a pipe 4 KB unless asked, and a frame
+    is tens of megabytes: passing one then takes longer than decoding and remapping it."""
+    if sys.platform == 'win32':
+        import _winapi, msvcrt
+        r, w = _winapi.CreatePipe(None, 1 << 20)
+        return msvcrt.open_osfhandle(r, os.O_RDONLY), msvcrt.open_osfhandle(w, 0)
+    return os.pipe()
+
+def start_decoder(args, info, w, h, deep=False):
+    """Start ffmpeg turning its input into raw BGR frames of w × h, 16 bits a channel if deep, else 8.
+    Returns (process, pipe to read them from)."""
+    r, w_end = frame_pipe()
+    try:
+        proc = subprocess.Popen(
+            [FFMPEG,'-y','-hide_banner','-loglevel','error', *args, '-vf', decode_filter(info, w, h),
+             '-f','rawvideo','-pix_fmt','bgr48le' if deep else 'bgr24','pipe:1'],
+            stdin=subprocess.DEVNULL, stdout=w_end, stderr=subprocess.DEVNULL, **_SP_KWARGS)
+    except BaseException:
+        os.close(r)
+        raise
+    finally:
+        os.close(w_end)
+    return proc, os.fdopen(r, 'rb', buffering=0)
+
+def read_frame(pipe, frame):
+    """Fill frame from the pipe. False if the pipe ends first."""
+    view = memoryview(frame).cast('B')
+    got = 0
+    while got < len(view):
+        n = pipe.readinto(view[got:])
+        if not n: return False
+        got += n
+    return True
+
+def extract_frame(path, frame_num, info, w, h):
+    proc, pipe = start_decoder(['-ss', f'{frame_num / info["fps"]:.4f}', '-i', str(path), '-frames:v', '1'], info, w, h)
+    frame = np.empty((h, w, 3), np.uint8)
+    with pipe:
+        whole = read_frame(pipe, frame)
+    proc.wait()
+    return frame if whole else None
 
 
 # ─── Room view renderer ───────────────────────────────────────
@@ -421,9 +466,14 @@ def wall_depth(verts, faces, center, axes, xs, ys):
         np.copyto(part, total, where=(np.minimum(np.minimum(a, b), c) >= -1e-6) & (total > part), casting="same_kind")
     return near
 
+def mesh_edges(faces):
+    """Every edge of the room once, as rows of two vertex numbers."""
+    edges = np.sort(np.array([fv for fv, ft in faces])[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    return np.unique(edges, axis=0)
+
 def render_room_view(verts, faces, eq_frame, center, rot_mat,
                      cam_yaw, cam_pitch, fov, out_w, out_h, mirror=False,
-                     seam_edges=None, wall_labels=None,
+                     seam_edges=None, wall_labels=None, grid_edges=None,
                      mode='equirect', hfov=360.0):
     """Render perspective view of equirect content with room seam wireframe overlay.
     Per-pixel equirect sampling for sharp preview, plus UV seam edges and wall labels.
@@ -442,45 +492,41 @@ def render_room_view(verts, faces, eq_frame, center, rot_mat,
     up = np.cross(right, forward)
     up = up / np.linalg.norm(up)
 
-    # Generate ray directions for each pixel
+    # Where each pixel looks, at depth 1
     aspect = out_w / out_h
     half_fov = np.tan(np.radians(fov) / 2)
-
     ys = np.linspace(half_fov, -half_fov, out_h)
     xs = np.linspace(-half_fov * aspect, half_fov * aspect, out_w)
-    gx, gy = np.meshgrid(xs, ys)
-
-    # Ray directions in world space
-    dirs = (gx[:,:,None] * right[None,None,:] +
-            gy[:,:,None] * up[None,None,:] +
-            forward[None,None,:])
-    flat_dirs = dirs.reshape(-1, 3)
-
-    # Apply rotation and sample source image
-    d = (rot_mat @ flat_dirs.T).T
     eh, ew = eq_frame.shape[:2]
+
+    depth, vscale = None, 1.0
     if mode == 'cylindrical':
         # The height in the panorama depends on how far away the wall is.
         # 1 / depth is linear across a flat wall, so every other pixel is enough.
         near = wall_depth(verts, faces, center, np.array([right, up, forward]),
                           np.linspace(xs[0], xs[-1], out_w // 2), np.linspace(ys[0], ys[-1], out_h // 2))
         grid = [np.linspace(0, n - 1, m, dtype=np.float32) for n, m in ((near.shape[1], out_w), (near.shape[0], out_h))]
-        wall = cv2.remap((near > 0).astype(np.float32), *np.meshgrid(*grid), cv2.INTER_LINEAR).ravel() > 0.99
-        near = cv2.remap(near, *np.meshgrid(*grid), cv2.INTER_LINEAR).ravel()
-        depth = np.where(wall, 1 / np.maximum(near, 1e-6), 0)
-        dx = -d[:,0] if mirror else d[:,0]
-        u = np.arctan2(dx, -d[:,2]) / np.radians(hfov) + 0.5
-        v = 0.5 + d[:,1] * depth / cylinder_scale(verts, faces, center, ew, eh, hfov)
-        valid = (depth > 0) & (u >= 0) & (u <= 1) & (v >= 0) & (v <= 1)
-        src_x, src_y = u * (ew-1), (1.0-v) * (eh-1)
-    else:
-        d /= np.linalg.norm(d, axis=1, keepdims=True)
-        src_x, src_y, valid = dirs_to_uv(d, ew, eh, mirror)
-    px = np.clip(src_x.astype(int), 0, ew-1)
-    py = np.clip(src_y.astype(int), 0, eh-1)
-    colors = eq_frame[py, px]
-    colors[~valid] = 0  # black outside coverage
-    img = colors.reshape(out_h, out_w, 3).copy()
+        wall = cv2.remap((near > 0).astype(np.float32), *np.meshgrid(*grid), cv2.INTER_LINEAR) > 0.99
+        near = cv2.remap(near, *np.meshgrid(*grid), cv2.INTER_LINEAR)
+        depth = np.where(wall, 1 / np.maximum(near, 1e-6), 0).astype(np.float32)
+        vscale = cylinder_scale(verts, faces, center, ew, eh, hfov)
+
+    # The camera's axes as the source sees them, then the source pixel for every pixel of the view
+    turn = np.array(rot_mat, dtype=np.float64) * [[-1.0 if mirror else 1.0], [1.0], [1.0]]
+    axes = [(turn @ right).tolist(), (turn @ up).tolist(), (turn @ forward).tolist()]
+    xs32, ys32 = xs.astype(np.float32), ys.astype(np.float32)[:, None]
+    map_x = np.empty((out_h, out_w), np.float32)
+    map_y = np.empty((out_h, out_w), np.float32)
+    def strip(r0, r1):
+        d = [xs32 * axes[0][n] + (ys32[r0:r1] * axes[1][n] + axes[2][n]) for n in range(3)]
+        if depth is not None:
+            d = [v * depth[r0:r1] for v in d]       # from directions to places on the walls
+        map_x[r0:r1], map_y[r0:r1] = source_xy(*d, ew, eh, mode, hfov, vscale)
+        if depth is not None:
+            map_x[r0:r1][depth[r0:r1] <= 0] = OUTSIDE
+    in_strips(out_h, out_w, strip)
+    img = cv2.remap(eq_frame, map_x, map_y, cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT if mode == 'cylindrical' else cv2.BORDER_WRAP)
 
     # Project all vertices to screen
     f_scale = 1.0 / half_fov
@@ -489,37 +535,27 @@ def render_room_view(verts, faces, eq_frame, center, rot_mat,
     cam_x = rel @ right
     cam_y = rel @ up
     valid_z = cam_z > 0.05    # in front of the camera
-    depth = np.where(valid_z, cam_z, 1)
-    sx = out_w/2 + cam_x / depth * f_scale / aspect * out_w/2
-    sy = out_h/2 - cam_y / depth * f_scale * out_h/2
+    z = np.where(valid_z, cam_z, 1)
+    sx = out_w/2 + cam_x / z * f_scale / aspect * out_w/2
+    sy = out_h/2 - cam_y / z * f_scale * out_h/2
+    on_screen = valid_z & (np.abs(sx) <= out_w*3) & (np.abs(sy) <= out_h*3)
+    points = np.rint(np.stack([np.where(on_screen, sx, 0), np.where(on_screen, sy, 0)], axis=1)).astype(np.int32)
+    thick = out_h / 550     # lines and labels keep their weight at any size
+
+    def lines(image, edges, color, width):
+        edges = np.asarray(edges, dtype=np.int64).reshape(-1, 2)
+        edges = edges[on_screen[edges].all(axis=1)]
+        if len(edges):
+            cv2.polylines(image, list(points[edges]), False, color, max(1, round(width * thick)), cv2.LINE_AA)
 
     # Draw light grid (all edges, semi-transparent)
     overlay = img.copy()
-    drawn = set()
-    for fv, ft in faces:
-        for a, b in [(fv[0],fv[1]), (fv[1],fv[2]), (fv[2],fv[0])]:
-            edge = (min(a,b), max(a,b))
-            if edge in drawn: continue
-            drawn.add(edge)
-            if not valid_z[a] or not valid_z[b]: continue
-            x0, y0 = int(sx[a]), int(sy[a])
-            x1, y1 = int(sx[b]), int(sy[b])
-            if (abs(x0) > out_w*3 or abs(y0) > out_h*3 or
-                abs(x1) > out_w*3 or abs(y1) > out_h*3):
-                continue
-            cv2.line(overlay, (x0,y0), (x1,y1), (200, 200, 200), 1, cv2.LINE_AA)
+    lines(overlay, mesh_edges(faces) if grid_edges is None else grid_edges, (200, 200, 200), 1)
     cv2.addWeighted(overlay, 0.15, img, 0.85, 0, img)
 
     # Draw seam edges (UV island boundaries) — bold
-    edges = seam_edges if seam_edges else []
-    for a, b in edges:
-        if not valid_z[a] or not valid_z[b]: continue
-        x0, y0 = int(sx[a]), int(sy[a])
-        x1, y1 = int(sx[b]), int(sy[b])
-        if (abs(x0) > out_w*3 or abs(y0) > out_h*3 or
-            abs(x1) > out_w*3 or abs(y1) > out_h*3):
-            continue
-        cv2.line(img, (x0,y0), (x1,y1), SEAM, 2, cv2.LINE_AA)
+    if seam_edges:
+        lines(img, seam_edges, SEAM, 2)
 
     # Draw wall labels
     if wall_labels:
@@ -534,9 +570,9 @@ def render_room_view(verts, faces, eq_frame, center, rot_mat,
             if 0 <= lx < out_w and 0 <= ly < out_h:
                 # Shadow + text
                 cv2.putText(img, label, (lx-1, ly+1), cv2.FONT_HERSHEY_SIMPLEX,
-                           0.7, (0,0,0), 3, cv2.LINE_AA)
+                           0.7 * thick, (0,0,0), max(1, round(3 * thick)), cv2.LINE_AA)
                 cv2.putText(img, label, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX,
-                           0.7, SEAM, 2, cv2.LINE_AA)
+                           0.7 * thick, SEAM, max(1, round(2 * thick)), cv2.LINE_AA)
 
     return img
 
@@ -547,6 +583,88 @@ PRORES_PROFILES = {
     "Proxy": 0, "LT": 1, "Standard": 2, "HQ": 3, "4444": 4, "4444 XQ": 5
 }
 
+def start_encoder(path, w, h, fps, profile, errors, deep=False):
+    """Start ffmpeg making a ProRes file from raw BGR frames of w × h, 16 bits a channel if deep, else 8.
+    Returns (process, pipe to write them to)."""
+    r, w_end = frame_pipe()
+    try:
+        proc = subprocess.Popen(
+            [FFMPEG,'-y','-hide_banner','-loglevel','error',
+             '-f','rawvideo','-pix_fmt','bgr48le' if deep else 'bgr24','-s',f'{w}x{h}','-r', fps, '-i','pipe:0',
+             # Players read HD ProRes as BT.709. Unasked, ffmpeg stores BT.601 and does not say so.
+             '-vf', 'scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd,'
+                    'setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709',
+             '-c:v','prores_ks','-profile:v',str(profile),
+             '-pix_fmt','yuv422p10le' if profile < 4 else 'yuva444p10le','-vendor','apl0', path],
+            stdin=r, stdout=subprocess.DEVNULL, stderr=errors, **_SP_KWARGS)
+    except BaseException:
+        os.close(w_end)
+        raise
+    finally:
+        os.close(r)
+    return proc, os.fdopen(w_end, 'wb')
+
+class Reader:
+    """Reads raw frames from a pipe on its own thread, so the next ones are decoded while one is remapped."""
+
+    def __init__(self, pipe, shape, dtype):
+        self.pipe, self.spare, self.ready = pipe, queue.Queue(), queue.Queue()
+        for _ in range(3):
+            self.spare.put(np.empty(shape, dtype))
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            while (frame := self.spare.get()) is not None and read_frame(self.pipe, frame):
+                self.ready.put(frame)
+        except (OSError, ValueError):
+            pass
+        self.ready.put(None)
+
+    def next(self):
+        """The next frame, or None after the last. Hand each one back with done()."""
+        return self.ready.get()
+
+    def done(self, frame):
+        self.spare.put(frame)
+
+    def stop(self):
+        """Call when the decoder has ended or been stopped: a read from a live one could wait forever."""
+        self.spare.put(None)
+        self.thread.join()
+
+class Writer:
+    """Writes raw frames to a pipe on its own thread, so the next one is remapped while one is encoded."""
+
+    def __init__(self, pipe, shape, dtype):
+        self.pipe, self.spare, self.full, self.failed = pipe, queue.Queue(), queue.Queue(), False
+        for _ in range(3):
+            self.spare.put(np.empty(shape, dtype))
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while (frame := self.full.get()) is not None:
+            try:
+                if not self.failed:
+                    self.pipe.write(memoryview(frame).cast('B'))
+            except (OSError, ValueError):
+                self.failed = True      # the encoder stopped
+            self.spare.put(frame)
+
+    def blank(self):
+        """A frame to fill. Waits while the encoder is behind."""
+        return self.spare.get()
+
+    def write(self, frame):
+        self.full.put(frame)
+
+    def close(self):
+        """Write what is left and end the thread."""
+        self.full.put(None)
+        self.thread.join()
+
 
 # ─── GUI ───────────────────────────────────────────────────────
 
@@ -555,9 +673,10 @@ class Stop(Exception):
 
 
 class App:
-    PREV_W = 880          # size the preview is computed at
+    PREV_W = 880          # shape of the preview: the room view is drawn at this times what fits the panel
     PREV_H = 550
-    PREV_EQ_W = 960
+    PREV_UV = 2           # the UV layout is drawn at this many times PREV_W × PREV_H
+    PREV_EQ_W = 3840      # widest the clip is decoded for the preview
     CENTER = (0, 0, -1.86)
     HINT = "Load a room (OBJ) and a clip to see the preview."
 
@@ -569,17 +688,21 @@ class App:
 
         self.verts = self.uvs = self.faces = None
         self.seam_edges = None
+        self.grid_edges = None
         self.wall_labels = None
         self.video_path = None
         self.video_info = None
         self.current_frame = None
-        self.map_x = self.map_y = None
+        self.layout = None       # (Layout for the UV preview, whether it is rotated)
+        self.maps = None         # (map x, map y, whether the source wraps) for the UV preview
         self.full_map_x = self.full_map_y = None
+        self.table_source = None  # the Decode size a loaded remap table was made for, if it says
         self.output_path = None
         self.rendering = False
         self.cancel_render = False
         self.rebuild_id = None
         self.frame_id = None
+        self.resize_id = None
         self.keyframes = []  # [(frame, pan, tilt, roll, cx, cy, cz), ...]
         self.guide_img = None
         self.picture = None  # the last preview, before it is fitted to the window
@@ -781,6 +904,16 @@ class App:
             menu.add_radiobutton(label=name, variable=self.prores_var, value=name)
         choice.configure(menu=menu)
         choice.grid(row=2, column=1, columnspan=3, sticky="ew", pady=(px(6), 0))
+        ttk.Label(grid, text="Quality", style="Dim.TLabel").grid(row=3, column=0, sticky="w", pady=(px(6), 0))
+        saved = load_config().get('quality')
+        self.quality_var = tk.StringVar(value=saved if saved in QUALITY else "Best")
+        choice = ttk.Menubutton(grid, textvariable=self.quality_var, width=9)
+        menu = tk.Menu(choice, tearoff=False)
+        for name in QUALITY:
+            menu.add_radiobutton(label=name, variable=self.quality_var, value=name,
+                                 command=lambda: save_config(dict(load_config(), quality=self.quality_var.get())))
+        choice.configure(menu=menu)
+        choice.grid(row=3, column=1, columnspan=3, sticky="ew", pady=(px(6), 0))
         self.rotate_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Rotate UV 90° left", variable=self.rotate_var,
                         command=self._on_orient).pack(anchor="w", pady=(px(8), 0))
@@ -873,11 +1006,12 @@ class App:
         try:
             w, h = self._size("Decode")
         except Stop:
-            w, h = 2, 1     # still being typed
-        return self.PREV_EQ_W, max(16, min(round(self.PREV_EQ_W * h / w), 2 * self.PREV_EQ_W))
+            w, h = 2 * self.PREV_EQ_W, self.PREV_EQ_W     # still being typed
+        wide = min(w, self.PREV_EQ_W)
+        return wide, max(16, min(round(wide * h / w), 2 * wide))
 
     def _on_decode(self, *_):
-        if self.current_frame is not None and self.current_frame.shape[0] != self._preview_decode()[1]:
+        if self.current_frame is not None and self.current_frame.shape[1::-1] != self._preview_decode():
             self._on_frame()
 
     # ── Files ──
@@ -899,7 +1033,9 @@ class App:
             self._set_status("This OBJ could not be read. It needs faces with UV coordinates.", error=True)
             return False
         self.verts, self.uvs, self.faces = verts, uvs, faces
+        self.layout = self.maps = None
         self.seam_edges = find_seam_edges(self.faces)
+        self.grid_edges = mesh_edges(self.faces)
         self.wall_labels = compute_wall_labels(self.verts)
         self._set_file("obj", path)
         self._set_status(f"Room: {len(verts):,} vertices · {len(faces):,} triangles")
@@ -962,6 +1098,14 @@ class App:
         self._set_file("in", path)
         self.frame.limits(0, max(0, info['frame_count'] - 1))
         self.frame.set(0)
+        if self.full_map_x is None:
+            # Decode at the clip's own size: every resize costs sharpness, and a panorama keeps its shape.
+            # A loaded remap table is left alone, because it was made for one size.
+            w, h = info['width'], info['height']
+            if w > 8192:
+                w, h = 8192, max(2, round(h * 8192 / w / 2) * 2)
+            for var, value in zip(self.sizes["Decode"], (w, h)):
+                var.set(value)
         self.output_path = os.path.splitext(path)[0] + "_warped.mov"
         self._set_file("out", self.output_path)
         self._extract_frame()
@@ -995,10 +1139,15 @@ class App:
         rw, rh = (out_h, out_w) if self.rotate_var.get() else (out_w, out_h)  # portrait internal
         center, rot = self._pose()
         mode, hfov = self._get_projection()
-        mx, my = build_remap(self.verts, self.uvs, self.faces, rw, rh, eq_w, eq_h, center, rot,
-                             mirror=self.mirror_var.get(), mode=mode, hfov=hfov)
+        layout = Layout(self.verts, self.uvs, self.faces, rw, rh)
+        mx, my = layout.maps(eq_w, eq_h, center, rot, self.mirror_var.get(), mode, hfov,
+                             cylinder_scale(self.verts, self.faces, center, eq_w, eq_h, hfov))
+        off = ~layout.inside | (mx < -1)    # no room there, or beside the panorama
+        np.clip(mx, 0, eq_w - 1, out=mx)    # in the file, below zero means no picture
+        mx[off] = my[off] = -1
         try:
-            np.savez_compressed(path, map_x=mx, map_y=my, rotate=np.array([1 if self.rotate_var.get() else 0]))
+            np.savez_compressed(path, map_x=mx, map_y=my, rotate=np.array([1 if self.rotate_var.get() else 0]),
+                                source=np.array([eq_w, eq_h]))
         except OSError as e:
             self._set_status(f"The remap table could not be saved: {e.strerror}", error=True)
             return
@@ -1012,10 +1161,14 @@ class App:
             return
         try:
             with np.load(path) as data:
-                self.full_map_x, self.full_map_y = data['map_x'], data['map_y']
+                mx, my = data['map_x'].astype(np.float32), data['map_y'].astype(np.float32)
+                source = tuple(int(v) for v in data['source']) if 'source' in data else None
+            if mx.ndim != 2 or mx.shape != my.shape:
+                raise ValueError
         except Exception:
             self._set_status("This is not a remap table saved by this app.", error=True)
             return
+        self.full_map_x, self.full_map_y, self.table_source = mx, my, source
         self.remap_lbl.config(text="Loaded")
         self._set_status(f"Remap table: {os.path.basename(path)}")
 
@@ -1069,20 +1222,28 @@ class App:
         if self.verts is None:
             return
         center, rot = self._pose()
-        # When rotate is on, build remap in portrait (swapped dims), rotate after
-        rw, rh = (self.PREV_H, self.PREV_W) if self.rotate_var.get() else (self.PREV_W, self.PREV_H)
+        rotate = self.rotate_var.get()
+        if self.layout is None or self.layout[1] != rotate:     # drawn once: the sliders do not change it
+            self.layout = Layout(self.verts, self.uvs, self.faces, self.PREV_W * self.PREV_UV,
+                                 self.PREV_H * self.PREV_UV, rotate), rotate
         mode, hfov = self._get_projection()
-        self.map_x, self.map_y = build_remap(
-            self.verts, self.uvs, self.faces, rw, rh, *self._preview_decode(), center, rot,
-            mirror=self.mirror_var.get(), mode=mode, hfov=hfov)
+        if self.current_frame is not None:
+            eq_h, eq_w = self.current_frame.shape[:2]
+        else:
+            eq_w, eq_h = self._preview_decode()
+        self.maps = (*self.layout[0].maps(eq_w, eq_h, center, rot, self.mirror_var.get(), mode, hfov,
+                                          cylinder_scale(self.verts, self.faces, center, eq_w, eq_h, hfov)),
+                     mode == 'equirect')
         self._update_canvas()
 
     def _extract_frame(self):
+        if self.frame_id is not None:
+            self.root.after_cancel(self.frame_id)
         self.frame_id = None
         if not self.video_path or not self.video_info:
             return
         size = self._preview_decode()
-        f = extract_frame(self.video_path, self.frame.get(), self.video_info['fps'], *size)
+        f = extract_frame(self.video_path, self.frame.get(), self.video_info, *size)
         if f is None:
             self._set_status("This frame could not be read.", error=True)
             return
@@ -1107,16 +1268,20 @@ class App:
             # Room view: free orbit camera inside room
             center, rot = self._pose()
             mode, hfov = self._get_projection()
+            # Drawn at the size it is shown, so it is as sharp as the screen.
+            fit = min(self.canvas.winfo_width() / self.PREV_W, self.canvas.winfo_height() / self.PREV_H)
+            fit = min(max(fit, 0.5), 3)
             result = render_room_view(
                 self.verts, self.faces, self.current_frame, center, rot,
                 cam_yaw=self.cam_yaw, cam_pitch=self.cam_pitch, fov=110,
-                out_w=self.PREV_W, out_h=self.PREV_H, mirror=self.mirror_var.get(),
-                seam_edges=self.seam_edges, wall_labels=self.wall_labels, mode=mode, hfov=hfov)
-        elif self.map_x is not None:
+                out_w=round(self.PREV_W * fit), out_h=round(self.PREV_H * fit), mirror=self.mirror_var.get(),
+                seam_edges=self.seam_edges, wall_labels=self.wall_labels, grid_edges=self.grid_edges,
+                mode=mode, hfov=hfov)
+        elif self.maps is not None:
             # UV layout view
-            result = remap_frame(self.current_frame, self.map_x, self.map_y)
-            if self.map_x.shape[0] > self.map_x.shape[1]:
-                result = cv2.rotate(result, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            layout = self.layout[0]
+            result = warp(self.current_frame, self.maps[:2], layout.mask,
+                          np.empty((*layout.inside.shape, 3), np.uint8), wrap=self.maps[2])
         else:
             result = cv2.resize(self.current_frame, (self.PREV_W, self.PREV_H))
 
@@ -1129,6 +1294,11 @@ class App:
 
     def _on_resize(self, event):
         self._draw_picture()
+        if self.picture is not None and self.view_var.get() == "room":
+            # Draw the room again at its new size, once the window has settled.
+            if self.resize_id is not None:
+                self.root.after_cancel(self.resize_id)
+            self.resize_id = self.root.after(150, self._update_canvas)
 
     def _draw_picture(self):
         """Fit the preview to its panel, or say what is missing."""
@@ -1200,7 +1370,8 @@ class App:
                    profile=PRORES_PROFILES[self.prores_var.get()], rotate=self.rotate_var.get(),
                    mirror=self.mirror_var.get(), mode=mode, hfov=hfov, center=center, rot=rot,
                    keyframes=list(self.keyframes) if animated else [],
-                   room=(self.verts, self.uvs, self.faces), table=(self.full_map_x, self.full_map_y))
+                   room=(self.verts, self.uvs, self.faces), table=(self.full_map_x, self.full_map_y),
+                   table_source=self.table_source, quality=self.quality_var.get())
         self.cancel_render = False
         self.rendering = True
         self.render_btn.configure(state="disabled")
@@ -1247,6 +1418,8 @@ class App:
             result = self._render(job), False
         except Stop as e:
             result = str(e), True
+        except MemoryError:
+            result = "There is not enough memory for this size. Choose a lower Quality, or a smaller Decode.", True
         except Exception as e:
             result = f"The render stopped: {e}", True
         self.q.put(("done", result))
@@ -1257,70 +1430,79 @@ class App:
         do_rotate, mirror, profile = job["rotate"], job["mirror"], job["profile"]
         mode, hfov, keyframes = job["mode"], job["hfov"], job["keyframes"]
         verts, uvs, faces = job["room"]
-        remap_w, remap_h = (out_h, out_w) if do_rotate else (out_w, out_h)
+        cubic, samples = QUALITY[job["quality"]]
+        table = job["table"]
         say = lambda text: self.q.put(("status", text))
 
-        if keyframes:
-            say("Building the geometry map…")
-            pos3d_map = build_uv_to_3d_map(verts, uvs, faces, remap_w, remap_h)
-        elif job["table"][0] is not None and job["table"][0].shape == (remap_h, remap_w):
-            mx, my = job["table"]
+        layout = maps = None
+        wrap = True
+        if not keyframes and table[0] is not None and table[0].shape == ((out_w, out_h) if do_rotate else (out_h, out_w)):
+            if job["table_source"] not in (None, (eq_w, eq_h)):
+                raise Stop("The remap table was made for Decode {} × {}. Set Decode to match it.".format(*job["table_source"]))
+            # The file holds the layout as it is in the OBJ, with -1 where there is no picture.
+            maps = [cv2.rotate(m, cv2.ROTATE_90_COUNTERCLOCKWISE) if do_rotate else m for m in table]
+            mask = np.repeat((maps[0] >= 0).view(np.uint8)[:, :, None] * 255, 3, axis=2)
+            samples = 1
         elif verts is None:
-            h, w = job["table"][0].shape
+            h, w = table[0].shape
             raise Stop(f"The remap table is {w} × {h}. Set Size to match it, or load a room.")
         else:
-            say("Building the remap table…")
-            mx, my = build_remap(verts, uvs, faces, remap_w, remap_h, eq_w, eq_h, job["center"], job["rot"],
-                                 mirror=mirror, mode=mode, hfov=hfov)
+            say("Drawing the room's layout…")
+            layout = Layout(verts, uvs, faces, out_w, out_h, do_rotate)
+            mask = layout.mask
+            wrap = mode == 'equirect'
+
+        def pose(center, rot):
+            """The maps for one orientation, in the arrays of the one before."""
+            vscale = cylinder_scale(verts, faces, center, eq_w, eq_h, hfov) if mode == 'cylindrical' else 1.0
+            return layout.maps(eq_w, eq_h, center, rot, mirror, mode, hfov, vscale, samples, maps)
+
+        if layout and not keyframes:
+            maps = pose(job["center"], job["rot"])
 
         info = job["info"]
+        # A clip with more than 8 bits goes through as 16, so the 10 bits of ProRes are all used.
+        # '<u2' is what ffmpeg calls bgr48le.
+        deep = info.get('deep', False)
+        depth = np.dtype('<u2') if deep else np.dtype(np.uint8)
+        if deep:
+            mask = mask.astype(depth) * 257
+        big = np.empty((out_h * samples, out_w * samples, 3), depth) if samples > 1 else None
         total = info['frame_count']
-        pix = 'yuv422p10le' if profile < 4 else 'yuva444p10le'
-        fsz = eq_w * eq_h * 3
         t0 = time.time()
         n = 0
         last_vals = None
         with tempfile.TemporaryFile() as errors:
-            dec = subprocess.Popen(
-                [FFMPEG,'-y','-hide_banner','-loglevel','error',
-                 '-i', job["video"], '-vf', f'scale={eq_w}:{eq_h}',
-                 '-f','rawvideo','-pix_fmt','bgr24','pipe:1'],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                bufsize=fsz, **_SP_KWARGS)
-            enc = subprocess.Popen(
-                [FFMPEG,'-y','-hide_banner','-loglevel','error',
-                 '-f','rawvideo','-pix_fmt','bgr24','-s',f'{out_w}x{out_h}',
-                 '-r', info['fps_str'], '-i','pipe:0',
-                 '-c:v','prores_ks','-profile:v',str(profile),
-                 '-pix_fmt',pix,'-vendor','apl0', job["out"]],
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors,
-                bufsize=out_w*out_h*3, **_SP_KWARGS)
+            dec, dec_out = start_decoder(['-i', job["video"]], info, eq_w, eq_h, deep)
             try:
-                while not self.cancel_render:
-                    raw = dec.stdout.read(fsz)
-                    if len(raw) < fsz: break
-                    frame = np.frombuffer(raw, dtype=np.uint8).reshape(eq_h, eq_w, 3)
+                enc, enc_in = start_encoder(job["out"], out_w, out_h, info['fps_str'], profile, errors, deep)
+            except BaseException:
+                dec.kill(); dec_out.close(); dec.wait()
+                raise
+            reader = Reader(dec_out, (eq_h, eq_w, 3), depth)
+            writer = Writer(enc_in, (out_h, out_w, 3), depth)
+            try:
+                while not self.cancel_render and not writer.failed:
+                    frame = reader.next()
+                    if frame is None: break
 
                     if keyframes:
                         vals = tuple(interpolate_keyframes(keyframes, n))
                         if vals != last_vals:
-                            mx, my = apply_orientation(pos3d_map, eq_w, eq_h, np.array(vals[3:6]),
-                                                       rotation_matrix(*vals[:3]), mirror, mode=mode, hfov=hfov)
+                            maps = pose(np.array(vals[3:6]), rotation_matrix(*vals[:3]))
                             last_vals = vals
 
-                    warped = remap_frame(frame, mx, my)
-                    if do_rotate:
-                        warped = cv2.rotate(warped, cv2.ROTATE_90_COUNTERCLOCKWISE)
-                    enc.stdin.write(warped.tobytes())
+                    writer.write(warp(frame, maps, mask, writer.blank(), big, cubic, wrap))
+                    reader.done(frame)
                     n += 1
                     if n % 5 == 0 or n == 1:
                         self.q.put(("progress", (n, total, (time.time() - t0) / n * max(total - n, 0))))
-            except OSError:
-                pass    # the encoder stopped; its own message is read below
             finally:
-                dec.stdout.close(); dec.wait()
+                dec.kill()      # if it is still going, nobody wants the rest
+                reader.stop(); dec_out.close(); dec.wait()
+                writer.close()  # an encoder that stopped has left its own message, read below
                 try:
-                    enc.stdin.close()
+                    enc_in.close()
                 except OSError:
                     pass
                 enc.wait()

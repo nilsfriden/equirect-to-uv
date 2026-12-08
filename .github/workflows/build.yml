@@ -34,15 +34,19 @@ jobs:
             if ($LASTEXITCODE) { exit 1 }
           }
 
+      # A folder in a zip, not --onefile: a one-file program unpacks itself at every start, which is slow
+      # and makes virus scanners take it for malware.
       - name: Build exe
         run: |
-          python -m PyInstaller --onefile --windowed --name "EquirectToUV" --icon icon.ico --add-data "icon.ico;." --add-data "fonts;fonts" --add-binary "ffmpeg\ffmpeg.exe;." --add-binary "ffmpeg\ffprobe.exe;." equirect_to_uv_gui_v2.py
+          python version_info.py
+          python -m PyInstaller --noconfirm --windowed --name "EquirectToUV" --icon icon.ico --version-file version.txt --add-data "icon.ico;." --add-data "fonts;fonts" --add-binary "ffmpeg\ffmpeg.exe;." --add-binary "ffmpeg\ffprobe.exe;." equirect_to_uv_gui_v2.py
+          Compress-Archive -Path dist\EquirectToUV -DestinationPath dist\EquirectToUV-Windows.zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: EquirectToUV-Windows
-          path: dist/EquirectToUV.exe
+          path: dist/EquirectToUV-Windows.zip
 
   build-macos:
     # Homebrew's ffmpeg only runs on the macOS it was made for or later, so
@@ -95,6 +99,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/EquirectToUV.exe
+            artifacts/EquirectToUV-Windows.zip
             artifacts/EquirectToUV-macOS.zip
           generate_release_notes: true

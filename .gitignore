@@ -4,6 +4,7 @@ __pycache__/
 build/
 dist/
 *.spec
+version.txt
 *.egg-info/
 .equirect_uv_config.json
 *.npz

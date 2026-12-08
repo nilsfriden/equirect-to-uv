@@ -19,7 +19,9 @@ Also supports cylindrical panoramas from standard cameras with adjustable HFOV.
 - **UV layout view:** see the actual output, with an optional UV guide on top
 - **Pan, tilt and roll** sliders: type a value, Shift-drag for fine steps, double-click to reset
 - **Keyframe animation** with smoothstep interpolation
-- **ProRes output** (Proxy through 4444 XQ)
+- **ProRes output** (Proxy through 4444 XQ), stored and tagged as BT.709. Clips with more than 8 bits (10-bit HEVC, ProRes, 16-bit stills) keep them through the render
+- **Quality** setting: Fast (bilinear), Sharp (bicubic) or Best (bicubic, four samples per pixel, which keeps
+  thin lines and small detail from breaking up where the picture is shrunk)
 - **Mirror & Rotate** for UV coordinate space matching
 - Saves/loads remap tables for fast batch processing
 - Remembers OBJ and guide paths between sessions
@@ -52,9 +54,16 @@ python equirect_to_uv_gui_v2.py
 5. Switch to UV layout to check the output
 6. Click Render. The result is a ProRes .mov
 
+Decode is the size the clip is brought to before it is remapped. It is set to the clip's own size when you
+load one, which is the sharpest. The picture goes on for two pixels past the edge of each UV island, so that
+no black is blended in along the seams when the texture is shown.
+
 ## Pre-built binaries
 
 Download from [Releases](../../releases). ffmpeg is included, so there is nothing else to install.
+
+On Windows: unzip `EquirectToUV-Windows.zip` anywhere and run `EquirectToUV.exe` in the folder. Keep the
+`_internal` folder next to it.
 
 On a Mac: the app is for Apple silicon (M1 or later) and macOS 15 or later. It is not signed with an Apple
 developer certificate, so macOS blocks it the first time. Open it once, then go to System Settings,
