@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 import theme
 
 NAME = "Equirect to UV"
-VERSION = "5.6"
+VERSION = "5.7"
 
 # ─── FFmpeg path resolution (supports PyInstaller bundle) ─────
 
@@ -758,14 +758,13 @@ class App:
                      f"{NAME} v{VERSION}\nRemaps 360° video and panoramas to the UV layout of a room.")
 
     def _section(self, parent, title, action=None, command=None):
-        """A section label with a rule, and a quiet button at the right if it has an action."""
+        """A section label, and a quiet button at the right if it has an action."""
         px = self.px
         head = ttk.Frame(parent)
-        head.pack(fill="x", pady=(px(14) if parent.pack_slaves() else 0, px(6)))
-        ttk.Label(head, text=title.upper(), style="Section.TLabel").pack(side="left")
+        head.pack(fill="x", pady=(px(16) if parent.pack_slaves() else 0, px(8)))
+        ttk.Label(head, text=title, style="Section.TLabel").pack(side="left")
         if action:
             ttk.Button(head, text=action, style="Quiet.TButton", command=command).pack(side="right")
-        ttk.Frame(head, style="Sep.TFrame", height=1).pack(side="left", fill="x", expand=True, padx=(px(8), 0))
         body = ttk.Frame(parent)
         body.pack(fill="x")
         return body
@@ -774,11 +773,12 @@ class App:
         px, root = self.px, self.root
         edge = px(16)
 
-        top = ttk.Frame(root, padding=(edge, px(10)))
+        top = ttk.Frame(root, padding=(edge, 0), height=px(theme.BAR_H))
         top.pack(fill="x")
+        top.pack_propagate(False)
         theme.wordmark(top, px, NAME).pack(side="left")
-        ttk.Label(top, text=f"v{VERSION}", style="Version.TLabel").pack(side="left", padx=(px(10), 0))
-        self.token = ttk.Label(top, text="READY", style="Token.TLabel")
+        ttk.Label(top, text=f"v{VERSION}", style="Version.TLabel").pack(side="left", padx=(px(12), 0))
+        self.token = ttk.Label(top, text="Ready", style="Token.TLabel")
         self.token.pack(side="right")
         ttk.Frame(root, style="Sep.TFrame", height=1).pack(fill="x")
 
@@ -813,11 +813,12 @@ class App:
         self.bar.pack(fill="x", pady=(px(12), px(4)))
         row = ttk.Frame(foot)
         row.pack(fill="x")
-        self.percent = ttk.Label(row, style="Status.TLabel", anchor="ne")
+        # Both are Tk labels, so the two texts stand on one line.
+        words = dict(fg=theme.DIM, bg=theme.BG, font=theme.FONT_SMALL, bd=0, padx=0, pady=0)
+        self.percent = tk.Label(row, anchor="ne", **words)
         self.percent.pack(side="right", anchor="n")
         # Three lines are always reserved, so a longer message moves nothing.
-        self.status = tk.Label(row, text="Ready", fg=theme.DIM, bg=theme.BG, font=theme.FONT_SMALL, height=3,
-                               anchor="nw", justify="left", wraplength=px(310), bd=0, padx=0, pady=0)
+        self.status = tk.Label(row, text="Ready", height=3, anchor="nw", justify="left", wraplength=px(310), **words)
         self.status.pack(side="left", fill="x", expand=True)
 
     def _build_settings(self, col):
@@ -933,9 +934,9 @@ class App:
         row = ttk.Frame(right)
         row.pack(fill="x", pady=(0, px(8)))
         self.view_var = tk.StringVar(value="room")
-        for text, value in (("Room", "room"), ("UV layout", "uv")):
-            ttk.Radiobutton(row, text=text, variable=self.view_var, value=value, style="Segment.Toolbutton",
-                            command=self._on_view_toggle).pack(side="left")
+        for text, value, end in (("Room", "room", "First"), ("UV layout", "uv", "Last")):
+            ttk.Radiobutton(row, text=text, variable=self.view_var, value=value,
+                            style=f"{end}.Segment.Toolbutton", command=self._on_view_toggle).pack(side="left")
         self.guide_var = tk.BooleanVar(value=False)
         ttk.Button(row, text="Load guide…", command=self._load_guide).pack(side="right")
         self.guide_check = ttk.Checkbutton(row, text="UV guide", variable=self.guide_var,
@@ -959,8 +960,8 @@ class App:
     def _set_status(self, text, error=False):
         self.status.config(text=text, fg=theme.ERROR if error else theme.DIM)
 
-    def _set_token(self, text="READY"):
-        self.token.configure(text=text, style="Token.TLabel" if text == "READY" else "Busy.Token.TLabel")
+    def _set_token(self, text="Ready"):
+        self.token.configure(text=text, style="Token.TLabel" if text == "Ready" else "Busy.Token.TLabel")
 
     def _set_file(self, key, path):
         """The file's name, with the middle left out if it is long."""
@@ -1306,7 +1307,7 @@ class App:
         w, h = c.winfo_width(), c.winfo_height()
         c.delete("all")
         if self.picture is None:
-            c.create_text(w // 2, h // 2, text=self.HINT, fill=theme.DIM, font=theme.FONT_BODY,
+            c.create_text(w // 2, h // 2, text=self.HINT, fill=theme.DIM, font=theme.FONT,
                           width=max(w - self.px(32), 1), justify="center")
             return
         ph, pw = self.picture.shape[:2]
@@ -1376,14 +1377,14 @@ class App:
         self.rendering = True
         self.render_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
-        self._set_token("RENDERING")
+        self._set_token("Rendering")
         self.bar.set(0, 1)
         threading.Thread(target=self._render_thread, args=(job,), daemon=True).start()
 
     def cancel(self):
         self.cancel_render = True
         self.cancel_btn.configure(state="disabled")
-        self._set_token("CANCELING")
+        self._set_token("Canceling")
 
     def _poll(self):
         """Show what the render thread has reported."""
