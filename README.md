@@ -71,8 +71,9 @@ Privacy & Security, and click Open Anyway.
 
 ## Building from source
 
-`.github/workflows/build.yml` has the Windows build commands. On a Mac, run `bash build_mac.sh`.
-Both need `pip install pyinstaller` and ffmpeg.
+On Windows, run `.\build.ps1`. It builds `dist\EquirectToUV-v<version>\EquirectToUV.exe` with the
+ffmpeg found on the PATH. On a Mac, run `bash build_mac.sh`. Both need `pip install pyinstaller` and ffmpeg.
+Pushing a version tag builds both on GitHub (`.github/workflows/build.yml`) and makes the release.
 
 ## License
 
